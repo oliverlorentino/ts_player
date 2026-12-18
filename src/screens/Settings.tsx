@@ -62,7 +62,7 @@ export default function Settings({
       <ScrollView contentContainerStyle={{ padding: 24, paddingTop: 0 }}>
         <Choices
           title="滑动灵敏度"
-          note="手指横向滑过一屏时，跳转的时间。滑动不暂停，也不弹出控件。"
+          note="手指横向滑过一屏时，跳转的时间。拖动时只显示细线，松手隐藏。沿画面底部拖动可定位到全片任意位置。"
           values={[
             [60, "精细 · 60 秒"],
             [120, "标准 · 120 秒"],
@@ -116,7 +116,7 @@ export default function Settings({
           </Text>
           <Text style={[ui.subtitle, { marginVertical: 16 }]}>
             {
-              "Still 0.1 · VLC 播放内核\n支持硬件解码的格式由内核自动选择。特殊编码、HDR 与杜比视界的显示效果需要真机验证。"
+              "Still 0.2 · VLC 播放内核\n支持硬件解码的格式由内核自动选择。特殊编码、HDR 与杜比视界的显示效果需要真机验证。"
             }
           </Text>
           <Button secondary onPress={onLogout}>

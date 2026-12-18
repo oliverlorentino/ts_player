@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   AppState,
-  PanResponder,
   Pressable,
   ScrollView,
   StatusBar,
@@ -21,7 +20,9 @@ import * as Orientation from "expo-screen-orientation";
 import { useKeepAwake } from "expo-keep-awake";
 import * as FileSystem from "expo-file-system/legacy";
 import { Jellyfin } from "../lib/jellyfin";
-import { clamp, formatTime, swipeTarget } from "../lib/gesture";
+import { clamp, formatTime } from "../lib/gesture";
+import SeekSurface from "./SeekSurface";
+import { withProgress } from "../lib/media";
 import { readPosition, savePosition } from "../lib/storage";
 import type { MediaItem, Playback, Preferences } from "../types";
 import { Button, colors, ErrorNote, IconButton, ui } from "../ui";
@@ -35,13 +36,14 @@ export default function Player({
   api: Jellyfin;
   item: MediaItem;
   prefs: Preferences;
-  onClose: () => void;
+  onClose: (progress?: MediaItem) => void;
 }) {
   useKeepAwake();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const player = useRef<VLCPlayer>(null);
   const active = useRef(true);
+  const autoStart = useRef(true);
   const [playback, setPlayback] = useState<Playback>();
   const playbackRef = useRef<Playback | undefined>(undefined);
   const [force, setForce] = useState(false);
@@ -56,7 +58,7 @@ export default function Player({
   const positionRef = useRef(0);
   const [duration, setDuration] = useState((item.RunTimeTicks || 0) / 1e7);
   const durationRef = useRef(duration);
-  const [dragPosition, setDragPosition] = useState<number>();
+  const hasPlayed = useRef(false);
   const dragging = useRef(false);
   const pendingSeek = useRef<{ position: number; until: number } | undefined>(
     undefined,
@@ -75,11 +77,9 @@ export default function Player({
   const started = useRef(false);
   const forceRef = useRef(force);
   forceRef.current = force;
-  const tapTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const lastTap = useRef(0);
   const reportQueue = useRef(Promise.resolve());
   const cachedSubtitles = useRef<string[]>([]);
   const subtitleRequest = useRef(0);
@@ -100,21 +100,34 @@ export default function Player({
       .catch(() => {
         if (active.current) setSyncError(true);
       });
-    void savePosition(api.session, item.Id, at).catch(() => {});
+    const atEnd = durationRef.current > 0 && at >= durationRef.current - 1;
+    void savePosition(api.session, item.Id, atEnd ? 0 : at).catch(() => {});
   }
   function hide() {
-    clearTimeout(tapTimer.current);
     clearTimeout(hideTimer.current);
-    lastTap.current = 0;
     setControls(false);
   }
+  function close() {
+    onClose(
+      hasPlayed.current
+        ? withProgress(item, positionRef.current, durationRef.current)
+        : undefined,
+    );
+  }
   function showControls() {
+    setPosition(positionRef.current);
     setControls(true);
     clearTimeout(hideTimer.current);
     hideTimer.current = setTimeout(() => setControls(false), 4000);
   }
   function seek(seconds: number) {
-    if (durationRef.current <= 0) return;
+    if (
+      !player.current ||
+      durationRef.current <= 0 ||
+      !Number.isFinite(seconds)
+    )
+      return;
+    resumed.current = true;
     const at = clamp(seconds, 0, Math.max(0, durationRef.current - 0.2));
     player.current?.seek(at / durationRef.current);
     pendingSeek.current = { position: at, until: Date.now() + 2500 };
@@ -127,8 +140,8 @@ export default function Player({
     setPaused(next);
     report("Playing/Progress");
   }
-  const actions = useRef({ seek, hide, showControls, report, pause });
-  actions.current = { seek, hide, showControls, report, pause };
+  const actions = useRef({ report, pause });
+  actions.current = { report, pause };
 
   useEffect(() => {
     active.current = true;
@@ -145,7 +158,6 @@ export default function Player({
       if (playbackRef.current) api.stopTranscode(playbackRef.current);
       active.current = false;
       subtitleRequest.current++;
-      clearTimeout(tapTimer.current);
       clearTimeout(hideTimer.current);
       clearInterval(timer);
       state.remove();
@@ -162,6 +174,9 @@ export default function Player({
     setLoading(true);
     setError("");
     setPlayback(undefined);
+    subtitleRequest.current++;
+    setTrackError("");
+    pendingSeek.current = undefined;
     setAudioTracks([]);
     setTextTracks([]);
     setAudioTrack(undefined);
@@ -176,25 +191,29 @@ export default function Player({
     resumed.current = false;
     void (async () => {
       try {
-        initialPosition.current = positionLoaded.current
-          ? positionRef.current
-          : await readPosition(
-              api.session,
-              item.Id,
-              (item.UserData?.PlaybackPositionTicks || 0) / 1e7,
-            );
-        positionLoaded.current = true;
-        const p = await api.playback(
-          item.Id,
-          prefs.bitrate,
-          force,
-          abort.signal,
-        );
+        const [p, resumeAt] = await Promise.all([
+          api.playback(item.Id, prefs.bitrate, force, abort.signal),
+          positionLoaded.current
+            ? positionRef.current
+            : readPosition(
+                api.session,
+                item.Id,
+                (item.UserData?.PlaybackPositionTicks || 0) / 1e7,
+              ),
+        ]);
         if (abort.signal.aborted) {
           api.stopTranscode(p);
           return;
         }
+        const duration =
+          (p.source.RunTimeTicks || item.RunTimeTicks || 0) / 1e7;
+        initialPosition.current =
+          duration > 0 && resumeAt >= duration - 2 ? 0 : resumeAt;
+        positionLoaded.current = true;
+        positionRef.current = initialPosition.current;
         playbackRef.current = p;
+        autoStart.current = !pausedRef.current;
+        if (!autoStart.current) setLoading(false);
         setPlayback(p);
       } catch (e) {
         if (!abort.signal.aborted) {
@@ -208,12 +227,17 @@ export default function Player({
 
   // iOS VLCKit emits milliseconds (verified against the installed native bridge).
   function updateDuration(milliseconds: number) {
-    if (milliseconds > 0) {
+    if (
+      Number.isFinite(milliseconds) &&
+      milliseconds > 0 &&
+      durationRef.current !== milliseconds / 1000
+    ) {
       durationRef.current = milliseconds / 1000;
       setDuration(milliseconds / 1000);
     }
   }
   function onPlaying(milliseconds: number, seekable: boolean) {
+    hasPlayed.current = true;
     updateDuration(milliseconds);
     setLoading(false);
     if (!resumed.current && seekable && durationRef.current > 0) {
@@ -259,109 +283,6 @@ export default function Player({
     [playback, prefs.networkCacheMs],
   );
 
-  const gesture = useMemo(() => {
-    let origin = 0;
-    let moved = false;
-    let target = 0;
-    let ignored = false;
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onPanResponderGrant: () => {
-        origin = positionRef.current;
-        target = origin;
-        moved = false;
-        ignored = false;
-      },
-      onPanResponderMove: (_, g) => {
-        if (ignored) return;
-        if (!moved && Math.abs(g.dy) > 12 && Math.abs(g.dy) > Math.abs(g.dx)) {
-          ignored = true;
-          clearTimeout(tapTimer.current);
-          lastTap.current = 0;
-          return;
-        }
-        if (Math.abs(g.dx) < 8 && !moved) return;
-        if (!moved) {
-          moved = true;
-          dragging.current = true;
-          actions.current.hide();
-        }
-        target = swipeTarget(
-          origin,
-          g.dx,
-          width,
-          durationRef.current,
-          prefs.swipeSeconds,
-        );
-        setDragPosition(target);
-      },
-      onPanResponderRelease: (event, g) => {
-        if (moved) {
-          actions.current.seek(target);
-          dragging.current = false;
-          setDragPosition(undefined);
-          return;
-        }
-        if (ignored || Math.abs(g.dy) > 12) return;
-        const now = Date.now();
-        if (lastTap.current && now - lastTap.current < 280) {
-          clearTimeout(tapTimer.current);
-          lastTap.current = 0;
-          actions.current.hide();
-          actions.current.seek(
-            positionRef.current +
-              (event.nativeEvent.locationX < width / 2 ? -1 : 1) *
-                prefs.doubleTapSeconds,
-          );
-        } else {
-          lastTap.current = now;
-          clearTimeout(tapTimer.current);
-          tapTimer.current = setTimeout(() => {
-            lastTap.current = 0;
-            setControls((visible) => !visible);
-            clearTimeout(hideTimer.current);
-            hideTimer.current = setTimeout(() => setControls(false), 4000);
-          }, 280);
-        }
-      },
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderTerminate: () => {
-        dragging.current = false;
-        setDragPosition(undefined);
-        clearTimeout(tapTimer.current);
-        lastTap.current = 0;
-      },
-    });
-  }, [width, prefs.swipeSeconds, prefs.doubleTapSeconds]);
-  const barWidth =
-    width - Math.max(20, insets.left) - Math.max(20, insets.right);
-  const barGesture = useMemo(() => {
-    let target = 0;
-    const update = (x: number) => {
-      target = clamp(x / Math.max(1, barWidth), 0, 1) * durationRef.current;
-      setDragPosition(target);
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onPanResponderGrant: (e) => {
-        dragging.current = true;
-        actions.current.hide();
-        update(e.nativeEvent.locationX);
-      },
-      onPanResponderMove: (e) => update(e.nativeEvent.locationX),
-      onPanResponderRelease: () => {
-        actions.current.seek(target);
-        dragging.current = false;
-        setDragPosition(undefined);
-      },
-      onPanResponderTerminationRequest: () => false,
-      onPanResponderTerminate: () => {
-        dragging.current = false;
-        setDragPosition(undefined);
-      },
-    });
-  }, [barWidth]);
-
   async function externalSubtitle(index: number) {
     const p = playbackRef.current;
     if (!p) return;
@@ -384,7 +305,6 @@ export default function Player({
         setTrackError("外挂字幕加载失败，可以选择内嵌字幕或关闭字幕。");
     }
   }
-  const displayed = dragPosition ?? position;
   return (
     <View style={s.root}>
       <StatusBar hidden />
@@ -394,7 +314,7 @@ export default function Player({
           ref={player}
           style={StyleSheet.absoluteFill}
           source={source}
-          autoplay={!paused}
+          autoplay={autoStart.current}
           paused={paused}
           rate={rate}
           resizeMode="contain"
@@ -428,6 +348,7 @@ export default function Player({
             }
             if (dragging.current) return;
             const at = e.currentTime / 1000;
+            if (!Number.isFinite(at) || at < 0) return;
             const pending = pendingSeek.current;
             if (
               pending &&
@@ -437,7 +358,8 @@ export default function Player({
               return;
             pendingSeek.current = undefined;
             positionRef.current = at;
-            setPosition(at);
+            if (controls && Math.floor(at) !== Math.floor(position))
+              setPosition(at);
           }}
           onPaused={() => {
             if (!pausedRef.current) pause(true);
@@ -453,10 +375,14 @@ export default function Player({
           }}
         />
       )}
-      <View
-        style={StyleSheet.absoluteFill}
-        {...gesture.panHandlers}
-        accessibilityLabel="播放画面，左右滑动调整进度，单击显示控件"
+      <SeekSurface
+        position={positionRef}
+        duration={durationRef}
+        dragging={dragging}
+        prefs={prefs}
+        seek={seek}
+        hide={hide}
+        toggle={() => (controls ? hide() : showControls())}
       />
       {loading && !error && (
         <View pointerEvents="none" style={s.loading}>
@@ -478,11 +404,7 @@ export default function Player({
             },
           ]}
         >
-          <IconButton
-            name="chevron-back"
-            label="返回媒体库"
-            onPress={onClose}
-          />
+          <IconButton name="chevron-back" label="返回媒体库" onPress={close} />
           <View style={{ flex: 1, marginHorizontal: 8 }}>
             <Text numberOfLines={1} style={s.title}>
               {item.Name}
@@ -520,14 +442,21 @@ export default function Player({
             name={paused ? "play" : "pause"}
             label={paused ? "播放" : "暂停"}
             onPress={() => {
-              if (paused && positionRef.current >= durationRef.current - 0.5)
-                seek(0);
+              if (
+                paused &&
+                durationRef.current > 0 &&
+                positionRef.current >= durationRef.current - 0.5
+              ) {
+                positionRef.current = 0;
+                setPosition(0);
+                setAttempt((n) => n + 1);
+              }
               pause(!paused);
               showControls();
             }}
           />
           <Text style={s.time}>
-            {formatTime(displayed)}{" "}
+            {formatTime(position)}{" "}
             <Text style={{ color: "#9aaba5" }}>/ {formatTime(duration)}</Text>
           </Text>
           <View style={{ flex: 1 }} />
@@ -545,45 +474,6 @@ export default function Player({
           />
         </View>
       )}
-      <View
-        accessibilityRole="adjustable"
-        accessibilityLabel="播放进度"
-        accessibilityValue={{
-          min: 0,
-          max: Math.round(duration),
-          now: Math.round(displayed),
-        }}
-        accessibilityActions={[
-          { name: "increment", label: "快进" },
-          { name: "decrement", label: "后退" },
-        ]}
-        onAccessibilityAction={(e) =>
-          seek(
-            positionRef.current +
-              (e.nativeEvent.actionName === "increment" ? 1 : -1) *
-                prefs.doubleTapSeconds,
-          )
-        }
-        style={[
-          s.barTouch,
-          {
-            bottom: Math.max(4, insets.bottom - 8),
-            left: Math.max(20, insets.left),
-            right: Math.max(20, insets.right),
-          },
-        ]}
-        {...barGesture.panHandlers}
-      >
-        <View pointerEvents="none" style={s.bar}>
-          <View
-            style={{
-              height: 2,
-              width: `${clamp((displayed / Math.max(1, duration)) * 100, 0, 100)}%`,
-              backgroundColor: colors.accent,
-            }}
-          />
-        </View>
-      </View>
       {!!error && (
         <View style={s.error}>
           <ErrorNote text={error} />
@@ -595,7 +485,7 @@ export default function Player({
           >
             重试播放
           </Button>
-          <Button secondary onPress={onClose}>
+          <Button secondary onPress={close}>
             返回媒体库
           </Button>
         </View>
@@ -773,8 +663,6 @@ const s = StyleSheet.create({
   },
   time: { color: colors.text, fontSize: 12, fontVariant: ["tabular-nums"] },
   sync: { color: colors.error, fontSize: 10 },
-  barTouch: { position: "absolute", height: 28, justifyContent: "center" },
-  bar: { height: 2, backgroundColor: "#ffffff33", overflow: "hidden" },
   error: {
     position: "absolute",
     top: "28%",

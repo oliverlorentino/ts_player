@@ -26,7 +26,7 @@ export default function App() {
   const [prefs, setPrefs] = useState<Preferences>(defaults);
   const [settings, setSettings] = useState(false);
   const [playing, setPlaying] = useState<MediaItem>();
-  const [refreshKey, setRefreshKey] = useState(0);
+  const [lastWatched, setLastWatched] = useState<MediaItem>();
   const api = useMemo(
     () => (session ? new Jellyfin(session) : undefined),
     [session],
@@ -53,6 +53,7 @@ export default function App() {
     try {
       await clearSession();
       setSettings(false);
+      setLastWatched(undefined);
       setSession(null);
     } catch {
       Alert.alert("退出失败", "无法清除钥匙串凭据，请重试。");
@@ -74,7 +75,7 @@ export default function App() {
           <Library
             api={api}
             prefs={prefs}
-            refreshKey={refreshKey}
+            lastWatched={lastWatched}
             onPreferences={updatePreferences}
             onPlay={setPlaying}
             onSettings={() => setSettings(true)}
@@ -108,9 +109,9 @@ export default function App() {
                 api={api}
                 item={playing}
                 prefs={prefs}
-                onClose={() => {
+                onClose={(progress) => {
+                  if (progress) setLastWatched(progress);
                   setPlaying(undefined);
-                  setRefreshKey((n) => n + 1);
                 }}
               />
             )}

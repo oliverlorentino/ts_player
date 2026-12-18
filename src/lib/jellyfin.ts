@@ -1,3 +1,4 @@
+import { isPhoto } from "./media";
 import type { MediaItem, MediaSource, Playback, Session } from "../types";
 
 export function normalizeServer(input: string) {
@@ -23,15 +24,18 @@ export function serverUrl(server: string, path: string) {
     return absolute;
   }
   const prefix = base.pathname.replace(/\/$/, "");
-  return new URL(
+  const resolved = new URL(
     path.startsWith(prefix + "/") && prefix
       ? path
       : prefix + "/" + path.replace(/^\//, ""),
     base.origin,
   );
+  if (resolved.origin !== base.origin)
+    throw new Error("媒体地址不属于当前服务器。");
+  return resolved;
 }
 export function authHeader(deviceId: string, token?: string) {
-  return `MediaBrowser Client="Still", Device="Personal Player", DeviceId="${deviceId}", Version="0.1.0"${token ? `, Token="${token}"` : ""}`;
+  return `MediaBrowser Client="Still", Device="Personal Player", DeviceId="${deviceId}", Version="0.2.0"${token ? `, Token="${token}"` : ""}`;
 }
 export async function request<T>(
   server: string,
@@ -167,18 +171,19 @@ export class Jellyfin {
   async items(parentId: string, start = 0, search = "", signal?: AbortSignal) {
     const q = new URLSearchParams({
       UserId: this.session.userId,
-      ParentId: parentId,
+      ...(parentId ? { ParentId: parentId } : {}),
       StartIndex: String(start),
       Limit: "100",
       Recursive: String(!!search),
       SortBy: "IsFolder,SortName",
       SortOrder: "Ascending",
-      Fields: "Overview,ChildCount,MediaSources",
+      Fields: "ChildCount",
       EnableUserData: "true",
       ...(search
         ? {
             SearchTerm: search,
-            IncludeItemTypes: "Movie,Episode,Video,Folder,Series,Season,BoxSet",
+            IncludeItemTypes:
+              "Movie,Episode,Video,Photo,PhotoAlbum,Folder,Series,Season,BoxSet",
           }
         : {}),
     });
@@ -190,7 +195,7 @@ export class Jellyfin {
   async resume(signal?: AbortSignal) {
     return (
       await this.get<{ Items: MediaItem[] }>(
-        `/Users/${this.session.userId}/Items/Resume?Limit=8&MediaTypes=Video&Fields=Overview,MediaSources`,
+        `/Users/${this.session.userId}/Items/Resume?Limit=8&MediaTypes=Video`,
         signal,
       )
     ).Items;
@@ -200,23 +205,40 @@ export class Jellyfin {
       `/Users/${this.session.userId}/Items/${encodeURIComponent(id)}`,
     );
   }
-  image(item: MediaItem, kind = "Primary", width = 480) {
+  image(
+    item: MediaItem,
+    kind = "Primary",
+    width = 480,
+    reader = false,
+    original = false,
+  ) {
     const tag =
       kind === "Backdrop"
         ? item.BackdropImageTags?.[0]
         : item.ImageTags?.[kind];
-    if (!tag) return undefined;
+    if (!tag && !isPhoto(item)) return undefined;
+    const id = encodeURIComponent(item.Id);
     const url = serverUrl(
       this.session.server,
-      `/Items/${item.Id}/Images/${kind}${kind === "Backdrop" ? "/0" : ""}`,
+      original
+        ? `/Items/${id}/Download`
+        : `/Items/${id}/Images/${kind}${kind === "Backdrop" ? "/0" : ""}`,
     );
-    url.search = new URLSearchParams({
-      maxWidth: String(width),
-      quality: "85",
-      tag,
-      api_key: this.session.token,
-    }).toString();
-    return url.toString();
+    if (!original) {
+      url.searchParams.set("maxWidth", String(width));
+      url.searchParams.set("maxHeight", String(reader ? 4096 : width * 2));
+      url.searchParams.set("quality", reader ? "95" : "85");
+      if (reader) url.searchParams.set("format", "jpg");
+    }
+    if (tag) url.searchParams.set("tag", tag);
+    const uri = url.toString();
+    return {
+      uri,
+      headers: {
+        Authorization: authHeader(this.session.deviceId, this.session.token),
+      },
+      cacheKey: `${this.session.userId}:${uri}`,
+    };
   }
   async playback(
     itemId: string,
@@ -245,9 +267,9 @@ export class Jellyfin {
       },
       signal,
     );
-    const source = data.MediaSources?.find(
-      (s) => (!force && s.SupportsDirectPlay) || s.TranscodingUrl,
-    );
+    const source =
+      (!force && data.MediaSources?.find((s) => s.SupportsDirectPlay)) ||
+      data.MediaSources?.find((s) => s.TranscodingUrl);
     if (!source)
       throw new Error(
         `没有可用播放源${data.ErrorCode ? `（${data.ErrorCode}）` : ""}。请检查 Jellyfin 转码权限与 FFmpeg 配置。`,
@@ -292,8 +314,11 @@ export class Jellyfin {
     paused: boolean,
   ) {
     const s = this.session;
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 8000);
     return fetch(serverUrl(s.server, `/Sessions/${event}`), {
       method: "POST",
+      signal: abort.signal,
       headers: {
         Authorization: authHeader(s.deviceId, s.token),
         "Content-Type": "application/json",
@@ -307,9 +332,11 @@ export class Jellyfin {
         CanSeek: true,
         PlayMethod: playback.method,
       }),
-    }).then((r) => {
-      if (!r.ok) throw new Error("观看进度同步失败");
-    });
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error("观看进度同步失败");
+      })
+      .finally(() => clearTimeout(timeout));
   }
   stopTranscode(playback: Playback) {
     if (!playback.isHls) return;

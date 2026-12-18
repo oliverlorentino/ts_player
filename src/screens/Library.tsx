@@ -1,8 +1,14 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import {
   ActivityIndicator,
   FlatList,
-  Image,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,22 +17,21 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { Image } from "expo-image";
+import PhotoReader from "./PhotoReader";
+import {
+  isFolder,
+  isPhoto,
+  mergePage,
+  updateResume,
+  type FolderPage,
+} from "../lib/media";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Jellyfin } from "../lib/jellyfin";
 import { formatTime } from "../lib/gesture";
 import type { MediaItem, Preferences } from "../types";
 import { Button, colors, ErrorNote, Icon, IconButton, ui } from "../ui";
-export const isFolder = (item: MediaItem) =>
-  item.IsFolder ||
-  [
-    "CollectionFolder",
-    "Folder",
-    "Series",
-    "Season",
-    "BoxSet",
-    "UserView",
-  ].includes(item.Type || "");
-function Cover({
+const Cover = React.memo(function Cover({
   item,
   api,
   wide = false,
@@ -35,13 +40,12 @@ function Cover({
   api: Jellyfin;
   wide?: boolean;
 }) {
-  const uri = api.image(
+  const source = api.image(
     item,
     wide && item.BackdropImageTags?.length ? "Backdrop" : "Primary",
     wide ? 900 : 480,
   );
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [uri]);
+  const [failed, setFailed] = useState<string>();
   return (
     <View
       style={[
@@ -50,17 +54,26 @@ function Cover({
         isFolder(item) && { backgroundColor: "#24372d" },
       ]}
     >
-      {uri && !failed ? (
+      {source && failed !== source.uri ? (
         <Image
-          source={{ uri }}
+          source={source}
+          cachePolicy="memory-disk"
+          recyclingKey={source.cacheKey}
+          enforceEarlyResizing
           style={StyleSheet.absoluteFill}
-          resizeMode="cover"
-          onError={() => setFailed(true)}
+          contentFit="cover"
+          onError={() => setFailed(source.uri)}
         />
       ) : (
         <>
           <Icon
-            name={isFolder(item) ? "folder-open-outline" : "film-outline"}
+            name={
+              isFolder(item)
+                ? "folder-open-outline"
+                : isPhoto(item)
+                  ? "image-outline"
+                  : "film-outline"
+            }
             color="#94aa95"
             size={wide ? 52 : 38}
           />
@@ -77,58 +90,146 @@ function Cover({
       )}
     </View>
   );
-}
-export default function Library({
-  api,
-  prefs,
-  refreshKey,
-  onPreferences,
-  onPlay,
-  onSettings,
-}: {
+});
+
+interface LibraryProps {
   api: Jellyfin;
   prefs: Preferences;
-  refreshKey: number;
+  lastWatched?: MediaItem;
   onPreferences: (p: Preferences) => void;
   onPlay: (item: MediaItem) => void;
   onSettings: () => void;
-}) {
+}
+interface Snapshot {
+  page: FolderPage;
+  query: string;
+  offset: number;
+  list: boolean;
+}
+
+export default function Library(props: LibraryProps) {
   const [path, setPath] = useState<MediaItem[]>([]);
-  const [items, setItems] = useState<MediaItem[]>([]);
+  const history = useRef<Snapshot[]>([]);
   const [resume, setResume] = useState<MediaItem[]>([]);
-  const [search, setSearch] = useState("");
-  const [query, setQuery] = useState("");
-  const [total, setTotal] = useState(0);
-  const [busy, setBusy] = useState(true);
+  const [resumeRevision, setResumeRevision] = useState(0);
+  const { api, lastWatched } = props;
+  const watched = useRef(lastWatched);
+  watched.current = lastWatched;
+  useEffect(() => {
+    const abort = new AbortController();
+    const atRequest = watched.current;
+    void api
+      .resume(abort.signal)
+      .then((rows) => {
+        if (abort.signal.aborted) return;
+        const latest = watched.current;
+        setResume(
+          latest && latest !== atRequest ? updateResume(rows, latest) : rows,
+        );
+      })
+      .catch(() => {});
+    return () => abort.abort();
+  }, [api, resumeRevision]);
+  useEffect(() => {
+    if (lastWatched) setResume((rows) => updateResume(rows, lastWatched));
+  }, [lastWatched]);
+
+  return (
+    <Directory
+      key={path.at(-1)?.Id ?? "root"}
+      {...props}
+      resume={resume}
+      refreshResume={() => setResumeRevision((n) => n + 1)}
+      path={path}
+      initial={history.current[path.length]}
+      enter={(folder, snapshot) => {
+        history.current.length = path.length;
+        history.current.push(snapshot);
+        setPath([...path, folder]);
+      }}
+      back={(depth) => {
+        history.current.length = depth + 1;
+        setPath(path.slice(0, depth));
+      }}
+    />
+  );
+}
+
+function Directory({
+  api,
+  prefs,
+  onPreferences,
+  onPlay,
+  onSettings,
+  path,
+  resume,
+  initial,
+  enter,
+  back,
+  refreshResume,
+}: LibraryProps & {
+  path: MediaItem[];
+  resume: MediaItem[];
+  initial?: Snapshot;
+  enter: (item: MediaItem, state: Snapshot) => void;
+  back: (depth: number) => void;
+  refreshResume: () => void;
+}) {
+  const [page, setPage] = useState<FolderPage | undefined>(initial?.page);
+  const [search, setSearch] = useState(initial?.query ?? "");
+  const [query, setQuery] = useState(initial?.query ?? "");
+  const [busy, setBusy] = useState(!initial);
   const [more, setMore] = useState(false);
   const [error, setError] = useState("");
+  const [moreError, setMoreError] = useState("");
   const [reload, setReload] = useState(0);
-  const generation = useRef(0);
+  const [reading, setReading] = useState<string>();
+  const listRef = useRef<FlatList<MediaItem>>(null);
+  const initialOffset = useRef(
+    initial?.list === prefs.list ? initial.offset : 0,
+  );
+  const offset = useRef(initialOffset.current);
+  const priorQuery = useRef(query);
+  const restored = useRef(!!initial);
+  const request = useRef<AbortController | null>(null);
   const morePending = useRef(false);
-  const { width } = useWindowDimensions();
-  const columns = prefs.list ? 1 : width > 700 ? 4 : 2;
   const parent = path.at(-1);
+  // The library is portrait-only. A landscape modal must not change row layout or remount it.
+  const screen = useWindowDimensions();
+  const width = Math.min(screen.width, screen.height);
+  const columns = prefs.list ? 1 : 2;
+  const items = page?.items ?? [];
+  const total = page?.total ?? 0;
+  const hasMore = !!page && page.next < total;
+  const photos = useMemo(() => page?.items.filter(isPhoto) ?? [], [page]);
   useEffect(() => {
     const t = setTimeout(() => setQuery(search.trim()), 300);
     return () => clearTimeout(t);
   }, [search]);
   useEffect(() => {
     const abort = new AbortController();
-    const current = ++generation.current;
-    setBusy(true);
-    setError("");
-    setItems([]);
-    setTotal(0);
-    setMore(false);
+    request.current = abort;
     morePending.current = false;
-    const load = async () => {
+    setMore(false);
+    setMoreError("");
+    setError("");
+    const changed = priorQuery.current !== query;
+    priorQuery.current = query;
+    if (changed) {
+      listRef.current?.scrollToOffset({ offset: 0, animated: false });
+      setPage(undefined);
+    }
+    if (restored.current && !changed && !reload) {
+      restored.current = false;
+      return () => abort.abort();
+    }
+    setBusy(true);
+    async function load() {
       try {
         if (!parent && !query) {
           const views = await api.views(abort.signal);
-          if (current === generation.current) {
-            setItems(views);
-            setTotal(views.length);
-          }
+          if (!abort.signal.aborted)
+            setPage({ items: views, total: views.length, next: views.length });
         } else {
           const result = await api.items(
             parent?.Id || "",
@@ -136,10 +237,7 @@ export default function Library({
             query,
             abort.signal,
           );
-          if (current === generation.current) {
-            setItems(result.Items);
-            setTotal(result.TotalRecordCount);
-          }
+          if (!abort.signal.aborted) setPage(mergePage(undefined, result));
         }
       } catch (e) {
         if (!abort.signal.aborted)
@@ -147,51 +245,64 @@ export default function Library({
       } finally {
         if (!abort.signal.aborted) setBusy(false);
       }
-    };
+    }
     void load();
-    return () => {
-      abort.abort();
-      generation.current++;
-    };
-  }, [api, parent?.Id, query, reload, refreshKey]);
-  useEffect(() => {
-    const abort = new AbortController();
-    void api
-      .resume(abort.signal)
-      .then(setResume)
-      .catch(() => setResume([]));
     return () => abort.abort();
-  }, [api, reload, refreshKey]);
-  async function loadMore() {
-    if (morePending.current || busy || items.length >= total) return;
+  }, [api, parent?.Id, query, reload]);
+
+  const loadMore = useCallback(async () => {
+    const signal = request.current?.signal;
+    if (
+      morePending.current ||
+      busy ||
+      !page ||
+      !hasMore ||
+      !signal ||
+      signal.aborted
+    )
+      return;
     morePending.current = true;
     setMore(true);
-    const current = generation.current;
+    setMoreError("");
     try {
-      const result = await api.items(parent?.Id || "", items.length, query);
-      if (current === generation.current)
-        setItems((old) => [
-          ...old,
-          ...result.Items.filter(
-            (next) => !old.some((existing) => existing.Id === next.Id),
-          ),
-        ]);
+      const result = await api.items(
+        parent?.Id || "",
+        page.next,
+        query,
+        signal,
+      );
+      if (!signal.aborted) setPage(mergePage(page, result));
     } catch (e) {
-      if (current === generation.current)
-        setError(e instanceof Error ? e.message : "加载失败");
+      if (!signal.aborted)
+        setMoreError(e instanceof Error ? e.message : "加载失败");
     } finally {
-      if (current === generation.current) {
+      if (!signal.aborted) {
         setMore(false);
         morePending.current = false;
       }
     }
-  }
+  }, [api, busy, page, hasMore, parent?.Id, query]);
+
   function open(item: MediaItem) {
-    if (isFolder(item)) {
-      setPath((p) => [...p, item]);
+    if (busy || search.trim() !== query) return;
+    if (isFolder(item) && page) {
+      enter(item, { page, query, list: prefs.list, offset: offset.current });
+    } else if (isPhoto(item)) {
+      setReading(item.Id);
+    } else {
+      onPlay(item);
+    }
+  }
+  function navigate(depth: number) {
+    if (depth < path.length) back(depth);
+    else {
       setSearch("");
       setQuery("");
-    } else onPlay(item);
+    }
+  }
+  function refresh() {
+    setReload((n) => n + 1);
+    if (!parent) refreshResume();
   }
   const header = (
     <View>
@@ -219,11 +330,7 @@ export default function Library({
           <IconButton
             name="arrow-back"
             label="上一级文件夹"
-            onPress={() => {
-              setPath((p) => p.slice(0, -1));
-              setSearch("");
-              setQuery("");
-            }}
+            onPress={() => navigate(path.length - 1)}
           />
         )}
         <View style={{ flex: 1 }}>
@@ -238,25 +345,13 @@ export default function Library({
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={[ui.row, { gap: 8, marginVertical: 16 }]}
       >
-        <Pressable
-          onPress={() => {
-            setPath([]);
-            setSearch("");
-            setQuery("");
-          }}
-        >
+        <Pressable onPress={() => navigate(0)}>
           <Text style={{ color: colors.muted }}>媒体库</Text>
         </Pressable>
         {path.map((p, i) => (
           <View key={p.Id} style={[ui.row, { gap: 8 }]}>
             <Icon name="chevron-forward" size={12} color={colors.muted} />
-            <Pressable
-              onPress={() => {
-                setPath(path.slice(0, i + 1));
-                setSearch("");
-                setQuery("");
-              }}
-            >
+            <Pressable onPress={() => navigate(i + 1)}>
               <Text
                 style={{
                   color: i === path.length - 1 ? colors.accent : colors.muted,
@@ -351,7 +446,7 @@ export default function Library({
       {!!error && (
         <View style={{ gap: 10, marginBottom: 16 }}>
           <ErrorNote text={error} />
-          <Button secondary onPress={() => setReload((n) => n + 1)}>
+          <Button secondary onPress={refresh}>
             重新加载
           </Button>
         </View>
@@ -361,7 +456,24 @@ export default function Library({
   return (
     <SafeAreaView style={ui.page} edges={["top", "left", "right"]}>
       <FlatList
+        ref={listRef}
         key={columns}
+        onScroll={(e) => {
+          offset.current = Math.max(0, e.nativeEvent.contentOffset.y);
+        }}
+        scrollEventThrottle={64}
+        onContentSizeChange={(_, h) => {
+          if (initialOffset.current > 0 && h > initialOffset.current) {
+            listRef.current?.scrollToOffset({
+              offset: initialOffset.current,
+              animated: false,
+            });
+            initialOffset.current = 0;
+          }
+        }}
+        windowSize={7}
+        maxToRenderPerBatch={8}
+        initialNumToRender={10}
         data={items}
         numColumns={columns}
         keyExtractor={(i) => i.Id}
@@ -370,11 +482,11 @@ export default function Library({
         columnWrapperStyle={columns > 1 ? { gap: 14 } : undefined}
         keyboardShouldPersistTaps="handled"
         refreshing={busy}
-        onRefresh={() => setReload((n) => n + 1)}
+        onRefresh={refresh}
         renderItem={({ item }) => (
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={`${isFolder(item) ? "打开文件夹" : "播放"} ${item.Name}`}
+            accessibilityLabel={`${isFolder(item) ? "打开文件夹" : isPhoto(item) ? "查看图片" : "播放"} ${item.Name}`}
             onPress={() => open(item)}
             style={[
               s.card,
@@ -400,19 +512,27 @@ export default function Library({
                   ? item.ChildCount === undefined
                     ? "浏览文件夹"
                     : `${item.ChildCount} 个项目`
-                  : [
-                      item.ProductionYear,
-                      item.RunTimeTicks
-                        ? formatTime(item.RunTimeTicks / 1e7)
-                        : "视频",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ")}
+                  : isPhoto(item)
+                    ? "图片"
+                    : [
+                        item.ProductionYear,
+                        item.RunTimeTicks
+                          ? formatTime(item.RunTimeTicks / 1e7)
+                          : "视频",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
               </Text>
             </View>
             {prefs.list && (
               <Icon
-                name={isFolder(item) ? "chevron-forward" : "play-outline"}
+                name={
+                  isFolder(item)
+                    ? "chevron-forward"
+                    : isPhoto(item)
+                      ? "image-outline"
+                      : "play-outline"
+                }
                 size={18}
                 color={colors.muted}
               />
@@ -428,16 +548,19 @@ export default function Library({
             >
               <Icon name="folder-open-outline" size={40} color={colors.muted} />
               <Text style={ui.subtitle}>
-                {query ? "没有找到匹配的视频或文件夹" : "这个文件夹还没有内容"}
+                {query ? "没有找到匹配的媒体或文件夹" : "这个文件夹还没有内容"}
               </Text>
             </View>
           ) : null
         }
         ListFooterComponent={
-          items.length < total ? (
-            <Button secondary busy={more} onPress={loadMore}>
-              加载更多
-            </Button>
+          hasMore ? (
+            <View style={{ gap: 12 }}>
+              {!!moreError && <ErrorNote text={moreError} />}
+              <Button secondary busy={more} onPress={loadMore}>
+                {moreError ? "重新加载下一页" : "加载更多"}
+              </Button>
+            </View>
           ) : (
             <Text
               style={[
@@ -450,6 +573,30 @@ export default function Library({
           )
         }
       />
+      {reading && (
+        <Modal
+          visible
+          animationType="fade"
+          presentationStyle="fullScreen"
+          supportedOrientations={[
+            "portrait",
+            "landscape-left",
+            "landscape-right",
+          ]}
+          onRequestClose={() => setReading(undefined)}
+        >
+          <PhotoReader
+            api={api}
+            photos={photos}
+            startId={reading}
+            more={hasMore}
+            loading={more || busy}
+            error={moreError}
+            onMore={loadMore}
+            onClose={() => setReading(undefined)}
+          />
+        </Modal>
+      )}
     </SafeAreaView>
   );
 }

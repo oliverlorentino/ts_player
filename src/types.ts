@@ -10,6 +10,7 @@ export interface MediaItem {
   Id: string;
   Name: string;
   Type?: string;
+  MediaType?: string;
   IsFolder?: boolean;
   ChildCount?: number;
   ProductionYear?: number;
