@@ -4,11 +4,13 @@
 
 ## 当前状态
 
-已实现 Jellyfin 登录、媒体库/文件夹逐层浏览、搜索、分页、继续观看、自定义播放控件、手势、码率/网络缓冲设置、音轨/字幕选择与播放进度同步。源码包含免费的 Apple ID 侧载构建路线。
+Still 0.2.0 支持 Jellyfin 登录、媒体库与文件夹浏览、搜索、分页、图片阅读、继续观看、自定义播放手势、码率与网络缓冲、音轨和字幕选择、播放进度同步。[源码仓库](https://github.com/oliverlorentino/ts_player)公开可见。
 
-**首个未签名 IPA 已在云端编译成功，但尚未连接你的 Jellyfin 或在 iPhone 上测试。** [源码仓库](https://github.com/oliverlorentino/ts_player)当前为公开仓库。[成功构建与制品](https://github.com/oliverlorentino/ts_player/actions/runs/42241661114)对应源码提交 `9477d759e8fab14707bbbd116a47a4c871645924`。Windows 本机安装包位于 `E:\ts_player\build\Still-unsigned.ipa`，安装步骤见 [INSTALL_IPHONE.md](INSTALL_IPHONE.md)。`dist/` 是 JS 发布产物，不是安装包。
+Windows 本机安装包保存在 `E:\ts_player\build\Still-unsigned.ipa`，版本、校验值和升级步骤见 [INSTALL_IPHONE.md](INSTALL_IPHONE.md)。`dist/` 存放供 iOS 使用的 JavaScript/Hermes 资源。
 
-验证结果：TypeScript 检查通过，13 项自动化测试通过，iOS Hermes 发布包导出成功，Expo iOS 配置解析通过。云端 Xcode 16.4 真机 Release 编译、IPA 打包和制品上传全部成功；本地校验了制品 SHA-256、ZIP 完整性、arm64 可执行文件和内置 JS 包。最低 iOS 版本为 15.1。Expo Doctor 为 16/17：剩余一项是 VLC 新架构兼容与旧图标包的目录元数据警告，详见下文。
+[iPhone 真机 Release 构建](https://github.com/oliverlorentino/ts_player/actions/runs/50287345639)已完成，安装包通过了 SHA-256、ZIP 完整性、arm64 架构、VLC 框架、图片模块和内置 Hermes 包检查。
+
+本版通过了 TypeScript 检查、22 项自动化测试、Expo 依赖版本检查和 iOS Hermes 导出。测试用模拟接口和触摸事件验证目录请求次数、翻页与拖动。手势手感、实际加载速度和解码兼容性仍需在连接真实 Jellyfin 的 iPhone 上验收。Expo Doctor 通过 16 项检查，剩余 1 项是原有依赖的兼容性元数据警告，详见下文。
 
 ## Windows 本地开发
 
@@ -32,11 +34,11 @@ VLC 是自定义原生模块，**不能用 Expo Go 测试这个播放器**。侧
 2. 在 GitHub 的 Actions 中选择 **Build iPhone IPA for personal sideloading**，点击 Run workflow。
 3. 工作流在 macOS runner 上安装依赖、测试、生成 Xcode 项目、编译 arm64 真机 Release 包，再上传 `Still-iPhone-unsigned` 制品。它不需要 Apple ID、证书或签名密钥。
 4. 下载制品并解压，得到 `Still-unsigned.ipa`。未签名 IPA 本身不能直接安装。
-5. 按 [AltStore Windows 官方安装说明](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows) 在 Windows 安装 AltServer，并把 AltStore Classic 装到 iPhone。按其要求配置 iTunes/iCloud、信任电脑与设备开发者模式。
+5. 如果本机已经有 AltServer，可以按 [安装说明](INSTALL_IPHONE.md) 直接选择 IPA 侧载。需要使用手机端 AltStore 时，按 [AltStore Windows 官方安装说明](https://faq.altstore.io/altstore-classic/how-to-install-altstore-windows) 在 Windows 安装 AltServer，并把 AltStore Classic 装到 iPhone。按其要求配置 iTunes/iCloud、信任电脑与设备开发者模式。
 6. 将 IPA 传到 iPhone“文件”中，用 AltStore 的 My Apps → `+` 选择文件，用你自己的免费 Apple ID 签名安装。Apple ID 只输入到你信任的签名工具，**不要发到聊天、仓库或工作流里**。
 7. 免费签名通常 7 天到期，需要刷新；AltStore 可以在与 AltServer 连接条件满足时自动刷新。免费账号还有同时安装 App 数量限制，详见 [AltStore 官方说明](https://faq.altstore.io/altstore-classic/your-altstore)。
 
-这条路线免苹果开发者年费，但 GitHub macOS 构建额度/费用取决于你的 GitHub 套餐与仓库设置。未越狱 iPhone 不能跳过签名。工作流已完成首次真实云构建；后续修改主分支中的源码或构建配置会自动重新构建，也可手动运行。GitHub 制品保留 7 天，本机已保存首个 IPA。
+这条路线免苹果开发者年费，但 GitHub macOS 构建额度/费用取决于你的 GitHub 套餐与仓库设置。未越狱 iPhone 不能跳过签名。工作流已完成首次真实云构建；后续修改主分支中的源码或构建配置会自动重新构建，也可手动运行。GitHub 制品保留 7 天，本机可保留下载的 IPA。
 
 如果已经有付费开发者账号，可用 `eas.json` 的 `development` 或 `preview` 构建，通过 EAS 进行签名与设备分发；先在自己的终端完成 EAS 登录、项目关联和设备注册，再运行 `npm run ios:build`。此路线不作为免费侧载的前置要求。
 
@@ -46,14 +48,24 @@ VLC 是自定义原生模块，**不能用 Expo Go 测试这个播放器**。侧
 
 媒体库首页对应 Jellyfin 的用户视图；进入后使用 `ParentId`、`Recursive=false` 逐层浏览。呈现的是 Jellyfin 管理的媒体层级，不保证和服务器操作系统目录一一对应。搜索会包含当前文件夹下的子目录。网格/列表可切换。
 
-播放手势：
+### 文件夹与图片
+
+关闭播放器后，列表会保留当前分页、搜索内容和滚动位置，同时在本机更新「接着上次看」。返回上层目录时优先恢复之前的列表。要查看服务器刚新增或删除的内容，请下拉刷新。
+
+点开 Jellyfin 已识别为图片的项目，即可在当前文件夹或当前搜索结果中按顺序阅读，跳过文件夹和视频。可以左右滑动翻页，也可以点右侧看下一张、点左侧看上一张，点中央收放工具栏。双指捏合可放大至 5 倍，放大时可平移查看细节，恢复原比例后继续翻页。顶部返回键回到目录。
+
+阅读器优先加载宽度上限为 2560 像素、高度上限为 4096 像素的预览，加载失败再尝试下载原图。原图受服务器下载权限与手机解码能力限制。封面和阅读图使用内存及磁盘缓存，缓存按用户与请求地址区分。页码后的 `+` 表示还有目录条目未读取。接近末尾会预取下一页，若中间有多页视频，可点「继续查找下一张」。
+
+### 播放手势
+
+正常播放、暂停和双击都不显示进度条。只有横向拖动时才出现 1.5 点细线，松手或取消立即隐藏。
 
 | 操作 | 行为 |
 | --- | --- |
-| 左右拖动画面 | 不暂停，不弹出控件或跳转提示；只更新底部 2 点细线，松手提交一次 seek |
+| 左右拖动画面 | 按设置的灵敏度相对快进或后退，松手只跳转一次，不暂停也不弹出控件 |
 | 双击左 / 右半侧 | 默认后退 / 快进 10 秒，不显示提示；步长可调整 |
 | 单击画面 | 切换自定义控件，4 秒自动隐藏 |
-| 拖动底部细线 | 跳转绝对位置；视觉高度 2 点，实际触摸高度 28 点 |
+| 在屏幕底部横向拖动 | 根据手指的横向位置跳转到全片对应位置，轻触不会跳转 |
 | 播放设置 | 倍速、内嵌音轨/字幕、外挂字幕与兼容转码 |
 | 横屏按钮 / 转动手机 | 播放时可横竖屏；退出恢复竖屏 |
 
@@ -65,7 +77,9 @@ VLC 内核优先直放 MKV、MP4、HEVC、H.264、DTS 等常见组合。不兼�
 
 - `App.tsx`：会话、设置与原生全屏播放入口。
 - `src/lib/jellyfin.ts`：设备能力协商、直放/转码、文件夹 API 和播放会话上报。
-- `src/screens/Player.tsx`：裸 VLC 画面、自定义控件、无提示手势、轨道切换。
+- `src/screens/Library.tsx` 和 `src/lib/media.ts` 负责目录栈、分页去重和本地进度。
+- `src/screens/PhotoReader.tsx` 负责图片翻页、缩放和加载恢复。
+- `src/screens/Player.tsx` 和 `src/screens/SeekSurface.tsx` 负责 VLC 播放、手势预览和轨道切换。
 - `src/lib/storage.ts`：钥匙串令牌、本机偏好和恢复点。
 - `.github/workflows/ios-unsigned.yml`：macOS 构建未签名真机 IPA。
 - `scripts/patch-vlc.cjs`：安装后对锁定版本的 iOS 桥接代码做小范围修复；校验原文防止升级时悄悄失效。
