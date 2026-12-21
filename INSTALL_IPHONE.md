@@ -7,15 +7,15 @@
 1. 保留手机上的 Still，将 iPhone 连到电脑并解锁，启动 Windows 上的 AltServer。
 2. 按住 Shift 点击任务栏右下角的 AltServer 菱形图标，选择 **Sideload .ipa…**，选择自己的 iPhone 和下方的 IPA 文件。详见 [AltServer 直接侧载说明](https://faq.altstore.io/release-notes/altserver)。
 3. 使用上次成功安装 Still 的同一个 Apple 账号签名。直接侧载需要定期手动重装。若出现签名冲突，先核对账号，避免直接卸载丢失数据。
-4. 打开 Still 的设置，确认底部显示「Still 0.2」，检查登录状态和续播位置。
+4. 打开 Still 的设置，确认底部显示「Still 0.2.1」，检查登录状态和续播位置。
 
 ## 安装包
 
 - Windows 本机 `E:\ts_player\build\Still-unsigned.ipa`。
-- 在 [GitHub 构建记录](https://github.com/oliverlorentino/ts_player/actions/runs/50287345639) 下方的 Artifacts 中选择 `Still-iPhone-unsigned`。下载 ZIP 后解压得到 IPA。云端保留 7 天，本机文件不受此期限影响。
-- 版本 0.2.0，arm64 真机，最低 iOS 15.1，包标识 `com.still.personalplayer`。
-- IPA 的 SHA-256 为 `ebae493ba523bd829e2ea438a3a7951abacd246e0037f0a81b90f16cc1e35e74`。
-- 旧版备份保存在 `E:\ts_player\build\0.1.0\Still-unsigned.ipa`。
+- 在 [GitHub 构建记录](https://github.com/oliverlorentino/ts_player/actions/runs/50726808084) 下方的 Artifacts 中选择 `Still-iPhone-unsigned`。下载 ZIP 后解压得到 IPA。云端保留 7 天，本机文件不受此期限影响。
+- 版本 0.2.1，arm64 真机，最低 iOS 15.1，包标识 `com.still.personalplayer`。
+- IPA 的 SHA-256 为 `9320f21335001175bfb940ddd1cd1581f28017d64e91a60bed375e6f11d7c964`。
+- 旧版备份保存在 `E:\ts_player\build\0.2.0\Still-unsigned.ipa`。
 
 ## 通过手机上的 AltStore Classic 安装
 
@@ -28,6 +28,6 @@
 
 ## 第一轮体验检查
 
-先在长目录里播放一个 MP4 和一个 MKV，检查播放时没有常驻进度条、横拖出现细线、松手隐藏、返回后仍停在原列表位置。再点开一张照片，试试左右划、点右侧翻页、点中央隐藏工具栏、双指缩放。默认视频网络缓冲为 1.5 秒，可在设置调整。
+先在长目录里播放一个 MP4 和一个 MKV，检查播放时没有常驻进度条、横拖出现细线、松手隐藏、返回后仍停在原列表位置。再点开一张照片，试试左右划、点右侧翻页、点中央隐藏工具栏、双指缩放。单击画面核对当前播放内核，点「…」查看协商耗时与起播总耗时。自动模式下符合条件的 MP4 使用 iOS 快速直放，可在设置选择「仅 VLC」对照。VLC 默认网络缓冲为 1.5 秒，可在设置调整。
 
 本版尚未在你的 iPhone 上实测安装、图片翻页、HDR 显示或拖动性能。详细检查项见 [DEVICE_TESTS.md](DEVICE_TESTS.md)。
