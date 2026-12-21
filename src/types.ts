@@ -58,6 +58,7 @@ export interface Playback {
 export interface Preferences {
   bitrate: number;
   networkCacheMs: number;
+  preferVlc?: boolean;
   swipeSeconds: number;
   doubleTapSeconds: number;
   list: boolean;

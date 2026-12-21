@@ -6,6 +6,7 @@ import { Jellyfin } from "../lib/jellyfin";
 import Library from "./Library";
 import PhotoReader from "./PhotoReader";
 import SeekSurface from "./SeekSurface";
+import Player from "./Player";
 
 vi.mock("react-native", () => ({
   View: "View",
@@ -14,6 +15,7 @@ vi.mock("react-native", () => ({
   ScrollView: "ScrollView",
   TextInput: "TextInput",
   ActivityIndicator: "ActivityIndicator",
+  AppState: { addEventListener: () => ({ remove: vi.fn() }) },
   Modal: "Modal",
   StatusBar: "StatusBar",
   FlatList: "FlatList",
@@ -26,6 +28,32 @@ vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ left: 0, right: 0, bottom: 24, top: 40 }),
 }));
 vi.mock("expo-image", () => ({ Image: "Image" }));
+vi.mock("expo-keep-awake", () => ({ useKeepAwake: () => {} }));
+vi.mock("expo-file-system/legacy", () => ({}));
+vi.mock("react-native-vlc-media-player", () => ({ VLCPlayer: "VLCPlayer" }));
+vi.mock("../lib/storage", () => ({
+  readPosition: async () => 93,
+  savePosition: async () => {},
+}));
+const native = vi.hoisted(() => ({
+  play: vi.fn(),
+  pause: vi.fn(),
+  currentTime: 0,
+  duration: 600,
+  playing: true,
+  addListener: vi.fn(() => ({ remove: vi.fn() })),
+}));
+vi.mock("expo-video", async () => {
+  const { useMemo } = await import("react");
+  return {
+    VideoView: "VideoView",
+    useVideoPlayer: (url: string, setup: (v: typeof native) => void) =>
+      useMemo(() => {
+        setup(native);
+        return native;
+      }, [url]),
+  };
+});
 vi.mock("expo-screen-orientation", () => ({
   unlockAsync: async () => {},
   lockAsync: async () => {},
@@ -47,6 +75,85 @@ afterEach(async () => {
   await act(async () => tree?.unmount());
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+async function openVideo(preferVlc = false) {
+  const api = new Jellyfin({
+    userId: "u",
+    deviceId: "d",
+    server: "https://example.org",
+    token: "sample",
+    userName: "u",
+    serverName: "server",
+  });
+  vi.spyOn(api, "playback").mockResolvedValue({
+    url: "https://example.org/stream.mp4",
+    method: "DirectPlay",
+    playSessionId: "p",
+    isHls: false,
+    source: {
+      Id: "file",
+      Container: "mp4",
+      RunTimeTicks: 600e7,
+      MediaStreams: [
+        { Index: 0, Type: "Video", Codec: "h264" },
+        { Index: 1, Type: "Audio", Codec: "aac" },
+      ],
+    },
+  });
+  vi.spyOn(api, "report").mockResolvedValue(undefined);
+  await act(async () => {
+    tree = create(
+      <Player
+        api={api}
+        tappedAt={performance.now()}
+        prefs={{ ...defaults, preferVlc }}
+        onClose={vi.fn()}
+        item={{ Id: "v", Name: "test" }}
+      />,
+    );
+  });
+  return api;
+}
+it("prepares the resume point before play, keeps custom controls and does not seek again on display", async () => {
+  let startedAt = 0;
+  native.play.mockImplementationOnce(() => {
+    startedAt = native.currentTime;
+  });
+  const api = await openVideo();
+  expect(startedAt).toBe(93);
+  const view = tree.root.findByProps({ nativeControls: false });
+  native.currentTime = 94;
+  await act(async () => view.props.onFirstFrameRender());
+  expect(native.currentTime).toBe(94);
+  expect(native.play).toHaveBeenCalledOnce();
+  expect(api.report).toHaveBeenCalledWith(
+    "Playing",
+    "v",
+    expect.anything(),
+    93,
+    false,
+  );
+  await act(async () => tree.root.findByType(SeekSurface).props.seek(210));
+  expect(native.currentTime).toBe(210);
+});
+it("reuses the negotiated playback on first-frame timeout", async () => {
+  vi.useFakeTimers();
+  const api = await openVideo();
+  act(() => {
+    vi.advanceTimersByTime(12000);
+  });
+  expect(
+    tree.root.findByProps({ autoAspectRatio: true }).props.source.uri,
+  ).toBe("https://example.org/stream.mp4");
+  expect(api.playback).toHaveBeenCalledOnce();
+  expect(native.pause).toHaveBeenCalledOnce();
+});
+it("respects VLC-only mode", async () => {
+  await openVideo(true);
+  expect(tree.root.findByProps({ autoAspectRatio: true })).toBeTruthy();
+  expect(native.play).not.toHaveBeenCalled();
 });
 
 it("only displays a line during drag and commits once without toggling playback controls", async () => {

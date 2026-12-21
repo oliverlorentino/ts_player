@@ -35,7 +35,7 @@ export function serverUrl(server: string, path: string) {
   return resolved;
 }
 export function authHeader(deviceId: string, token?: string) {
-  return `MediaBrowser Client="Still", Device="Personal Player", DeviceId="${deviceId}", Version="0.2.0"${token ? `, Token="${token}"` : ""}`;
+  return `MediaBrowser Client="Still", Device="Personal Player", DeviceId="${deviceId}", Version="0.2.1"${token ? `, Token="${token}"` : ""}`;
 }
 export async function request<T>(
   server: string,

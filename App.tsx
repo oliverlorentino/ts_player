@@ -25,7 +25,10 @@ export default function App() {
   const [ready, setReady] = useState(false);
   const [prefs, setPrefs] = useState<Preferences>(defaults);
   const [settings, setSettings] = useState(false);
-  const [playing, setPlaying] = useState<MediaItem>();
+  const [playing, setPlaying] = useState<{
+    item: MediaItem;
+    tappedAt: number;
+  }>();
   const [lastWatched, setLastWatched] = useState<MediaItem>();
   const api = useMemo(
     () => (session ? new Jellyfin(session) : undefined),
@@ -77,7 +80,7 @@ export default function App() {
             prefs={prefs}
             lastWatched={lastWatched}
             onPreferences={updatePreferences}
-            onPlay={setPlaying}
+            onPlay={(item) => setPlaying({ item, tappedAt: performance.now() })}
             onSettings={() => setSettings(true)}
           />
           <Modal
@@ -107,7 +110,8 @@ export default function App() {
             {playing && (
               <Player
                 api={api}
-                item={playing}
+                item={playing.item}
+                tappedAt={playing.tappedAt}
                 prefs={prefs}
                 onClose={(progress) => {
                   if (progress) setLastWatched(progress);

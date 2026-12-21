@@ -21,6 +21,8 @@ import { useKeepAwake } from "expo-keep-awake";
 import * as FileSystem from "expo-file-system/legacy";
 import { Jellyfin } from "../lib/jellyfin";
 import { clamp, formatTime } from "../lib/gesture";
+import FastVideo, { type FastHandle } from "./FastVideo";
+import { canUseFastPlayer, startPosition } from "../lib/startup";
 import SeekSurface from "./SeekSurface";
 import { withProgress } from "../lib/media";
 import { readPosition, savePosition } from "../lib/storage";
@@ -30,11 +32,13 @@ import { Button, colors, ErrorNote, IconButton, ui } from "../ui";
 export default function Player({
   api,
   item,
+  tappedAt,
   prefs,
   onClose,
 }: {
   api: Jellyfin;
   item: MediaItem;
+  tappedAt: number;
   prefs: Preferences;
   onClose: (progress?: MediaItem) => void;
 }) {
@@ -42,9 +46,17 @@ export default function Player({
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const player = useRef<VLCPlayer>(null);
+  const fastPlayer = useRef<FastHandle>(null);
+  const [fallback, setFallback] = useState(false);
+  const [infoMs, setInfoMs] = useState<number>();
+  const [displayMs, setDisplayMs] = useState<number>();
+  const measuredFrame = useRef(false);
+  const clock = useRef(tappedAt);
   const active = useRef(true);
   const autoStart = useRef(true);
   const [playback, setPlayback] = useState<Playback>();
+  const fast =
+    !!playback && !prefs.preferVlc && !fallback && canUseFastPlayer(playback);
   const playbackRef = useRef<Playback | undefined>(undefined);
   const [force, setForce] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -122,14 +134,15 @@ export default function Player({
   }
   function seek(seconds: number) {
     if (
-      !player.current ||
+      (!player.current && !fastPlayer.current) ||
       durationRef.current <= 0 ||
       !Number.isFinite(seconds)
     )
       return;
     resumed.current = true;
     const at = clamp(seconds, 0, Math.max(0, durationRef.current - 0.2));
-    player.current?.seek(at / durationRef.current);
+    if (fastPlayer.current) fastPlayer.current.seek(at);
+    else player.current?.seek(at / durationRef.current);
     pendingSeek.current = { position: at, until: Date.now() + 2500 };
     positionRef.current = at;
     setPosition(at);
@@ -174,6 +187,10 @@ export default function Player({
     setLoading(true);
     setError("");
     setPlayback(undefined);
+    if (positionLoaded.current || attempt > 0)
+      clock.current = performance.now();
+    setInfoMs(undefined);
+    setDisplayMs(undefined);
     subtitleRequest.current++;
     setTrackError("");
     pendingSeek.current = undefined;
@@ -191,8 +208,11 @@ export default function Player({
     resumed.current = false;
     void (async () => {
       try {
-        const [p, resumeAt] = await Promise.all([
-          api.playback(item.Id, prefs.bitrate, force, abort.signal),
+        const requestedAt = performance.now();
+        const [result, resumeAt] = await Promise.all([
+          api
+            .playback(item.Id, prefs.bitrate, force, abort.signal)
+            .then((p) => ({ p, ms: performance.now() - requestedAt })),
           positionLoaded.current
             ? positionRef.current
             : readPosition(
@@ -201,14 +221,16 @@ export default function Player({
                 (item.UserData?.PlaybackPositionTicks || 0) / 1e7,
               ),
         ]);
+        const { p, ms } = result;
         if (abort.signal.aborted) {
           api.stopTranscode(p);
           return;
         }
         const duration =
           (p.source.RunTimeTicks || item.RunTimeTicks || 0) / 1e7;
-        initialPosition.current =
-          duration > 0 && resumeAt >= duration - 2 ? 0 : resumeAt;
+        setInfoMs(Math.round(ms));
+        if (duration > 0) updateDuration(duration * 1000);
+        initialPosition.current = startPosition(resumeAt, duration);
         positionLoaded.current = true;
         positionRef.current = initialPosition.current;
         playbackRef.current = p;
@@ -252,6 +274,43 @@ export default function Player({
       started.current = true;
       report("Playing");
     }
+  }
+  function markDisplayed(frame = false) {
+    measuredFrame.current = frame;
+    const elapsed = Math.round(performance.now() - clock.current);
+    setDisplayMs(elapsed);
+  }
+  function fastFailed() {
+    // Reuse the negotiated URL and session. No second PlaybackInfo or transcode.
+    if (!active.current || !fast || playbackRef.current !== playback) return;
+    initialPosition.current = positionRef.current;
+    resumed.current = false;
+    pendingSeek.current = undefined;
+    autoStart.current = !pausedRef.current;
+    setLoading(autoStart.current);
+    setDisplayMs(undefined);
+    setFallback(true);
+  }
+  function progress(at: number) {
+    if (dragging.current || !Number.isFinite(at) || at < 0) return;
+    const pending = pendingSeek.current;
+    if (
+      pending &&
+      Date.now() < pending.until &&
+      Math.abs(at - pending.position) > 3
+    )
+      return;
+    pendingSeek.current = undefined;
+    positionRef.current = at;
+    if (controls && Math.floor(at) !== Math.floor(position)) setPosition(at);
+  }
+  function ended() {
+    positionRef.current = durationRef.current;
+    setPosition(durationRef.current);
+    pause(true);
+    showControls();
+    report("Playing/Stopped");
+    started.current = false;
   }
   function playbackFailed() {
     if (!forceRef.current) {
@@ -308,72 +367,84 @@ export default function Player({
   return (
     <View style={s.root}>
       <StatusBar hidden />
-      {source && (
-        <VLCPlayer
-          key={`${playback?.playSessionId}-${attempt}`}
-          ref={player}
-          style={StyleSheet.absoluteFill}
-          source={source}
-          autoplay={autoStart.current}
+      {fast && playback ? (
+        <FastVideo
+          key={playback.playSessionId}
+          ref={fastPlayer}
+          url={playback.url}
+          start={initialPosition.current}
           paused={paused}
           rate={rate}
-          resizeMode="contain"
-          autoAspectRatio
-          playInBackground={false}
-          audioTrack={audioTrack}
-          textTrack={textTrack}
-          subtitleUri={subtitleUri || undefined}
-          acceptInvalidCertificates={false}
-          onPlaying={(e) => onPlaying(e.duration, e.seekable)}
-          onLoad={(e) => {
-            updateDuration(e.duration);
-            setAudioTracks(e.audioTracks || []);
-            setTextTracks(e.textTracks || []);
-          }}
-          onProgress={(e) => {
-            updateDuration(e.duration);
-            if (
-              !resumed.current &&
-              e.currentTime > 0 &&
-              durationRef.current > 0
-            ) {
-              resumed.current = true;
-              if (
-                initialPosition.current > 0 &&
-                initialPosition.current < durationRef.current - 2
-              ) {
-                seek(initialPosition.current);
-                return;
-              }
+          onFrame={(seconds, frame) => {
+            if (playbackRef.current !== playback) return;
+            resumed.current = true;
+            markDisplayed(frame);
+            onPlaying(seconds * 1000, false);
+            if (initialPosition.current > 0 && !pendingSeek.current) {
+              pendingSeek.current = {
+                position: initialPosition.current,
+                until: Date.now() + 3000,
+              };
             }
-            if (dragging.current) return;
-            const at = e.currentTime / 1000;
-            if (!Number.isFinite(at) || at < 0) return;
-            const pending = pendingSeek.current;
-            if (
-              pending &&
-              Date.now() < pending.until &&
-              Math.abs(at - pending.position) > 3
-            )
-              return;
-            pendingSeek.current = undefined;
-            positionRef.current = at;
-            if (controls && Math.floor(at) !== Math.floor(position))
-              setPosition(at);
           }}
-          onPaused={() => {
-            if (!pausedRef.current) pause(true);
-          }}
-          onError={playbackFailed}
-          onEnd={() => {
-            positionRef.current = durationRef.current;
-            setPosition(durationRef.current);
-            pause(true);
-            showControls();
-            report("Playing/Stopped");
-            started.current = false;
-          }}
+          onTime={progress}
+          onEnd={ended}
+          onFailure={fastFailed}
         />
+      ) : (
+        source && (
+          <VLCPlayer
+            key={`${playback?.playSessionId}-${attempt}`}
+            ref={player}
+            style={StyleSheet.absoluteFill}
+            source={source}
+            autoplay={autoStart.current}
+            paused={paused}
+            rate={rate}
+            resizeMode="contain"
+            autoAspectRatio
+            playInBackground={false}
+            audioTrack={audioTrack}
+            textTrack={textTrack}
+            subtitleUri={subtitleUri || undefined}
+            acceptInvalidCertificates={false}
+            onPlaying={(e) => onPlaying(e.duration, e.seekable)}
+            onLoad={(e) => {
+              updateDuration(e.duration);
+              setAudioTracks(e.audioTracks || []);
+              setTextTracks(e.textTracks || []);
+            }}
+            onProgress={(e) => {
+              updateDuration(e.duration);
+              if (
+                !resumed.current &&
+                e.currentTime > 0 &&
+                durationRef.current > 0
+              ) {
+                resumed.current = true;
+                if (
+                  initialPosition.current > 0 &&
+                  initialPosition.current < durationRef.current - 2
+                ) {
+                  seek(initialPosition.current);
+                  return;
+                }
+              }
+              progress(e.currentTime / 1000);
+              if (
+                displayMs === undefined &&
+                !pendingSeek.current &&
+                e.currentTime > 0
+              )
+                markDisplayed();
+            }}
+            onPaused={() => {
+              if (!pausedRef.current) pause(true);
+            }}
+            onError={playbackFailed}
+            onEnd={ended}
+          />
+        )
       )}
       <SeekSurface
         position={positionRef}
@@ -411,7 +482,11 @@ export default function Player({
             </Text>
             <Text style={s.meta}>
               {playback?.method === "DirectPlay"
-                ? "原片直放 · VLC"
+                ? fast
+                  ? "快速直放 · iOS"
+                  : fallback
+                    ? "原片直放 · VLC 回退"
+                    : "原片直放 · VLC"
                 : playback?.method === "DirectStream"
                   ? "Jellyfin 重封装 · VLC"
                   : "Jellyfin 转码 · VLC"}
@@ -537,6 +612,13 @@ export default function Player({
                   </Pressable>
                 ))}
               </View>
+              {infoMs !== undefined && (
+                <Text style={[ui.subtitle, { marginTop: 16 }]}>
+                  Jellyfin 协商 {infoMs} ms ·{" "}
+                  {measuredFrame.current ? "点击到首帧" : "点击到首次进度"}{" "}
+                  {displayMs === undefined ? "等待中" : `${displayMs} ms`}
+                </Text>
+              )}
               <Text style={s.groupTitle}>音轨</Text>
               {audioTracks.length ? (
                 audioTracks.map((t) => (
@@ -556,7 +638,9 @@ export default function Player({
                   </Pressable>
                 ))
               ) : (
-                <Text style={ui.subtitle}>播放后显示可用音轨</Text>
+                <Text style={ui.subtitle}>
+                  {fast ? "AAC · 单音轨" : "播放后显示可用音轨"}
+                </Text>
               )}
               <Text style={s.groupTitle}>字幕</Text>
               <Pressable

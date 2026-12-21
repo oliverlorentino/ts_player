@@ -86,7 +86,17 @@ export default function Settings({
           }
         />
         <Choices
-          title="网络缓冲"
+          title="播放内核"
+          note="自动模式使用 iPhone 快速直放单音轨、无字幕的 H.264 / AAC MP4。其他格式、字幕和多音轨使用 VLC。两种模式都保留 Still 手势。"
+          values={[
+            [0, "自动"],
+            [1, "仅 VLC"],
+          ]}
+          value={prefs.preferVlc ? 1 : 0}
+          change={(value) => onChange({ ...prefs, preferVlc: value === 1 })}
+        />
+        <Choices
+          title="VLC 网络缓冲"
           note="VLC 网络缓冲目标。大缓冲更抗网络波动，但首次播放和跳转可能更慢；不是离线下载。"
           values={[
             [500, "灵敏 · 0.5 秒"],
@@ -116,7 +126,7 @@ export default function Settings({
           </Text>
           <Text style={[ui.subtitle, { marginVertical: 16 }]}>
             {
-              "Still 0.2 · VLC 播放内核\n支持硬件解码的格式由内核自动选择。特殊编码、HDR 与杜比视界的显示效果需要真机验证。"
+              "Still 0.2.1 · iOS + VLC\n支持硬件解码的格式由内核自动选择。特殊编码、HDR 与杜比视界的显示效果需要真机验证。"
             }
           </Text>
           <Button secondary onPress={onLogout}>
